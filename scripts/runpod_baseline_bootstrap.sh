@@ -47,7 +47,8 @@ fi
 git fetch origin
 git checkout -B "$BRANCH_NAME" "origin/$BRANCH_NAME"
 git status
-git rev-parse HEAD | tee "$REPO_PATH/.bootstrap_git_commit.txt"
+BOOTSTRAP_GIT_COMMIT="$(git rev-parse HEAD)"
+echo "$BOOTSTRAP_GIT_COMMIT"
 
 if [[ ! -d "$REPO_PATH/.venv" ]]; then
   python3 -m venv "$REPO_PATH/.venv"
@@ -85,7 +86,7 @@ fi
 if [[ -f "$REPO_PATH/final_model.int8.ptz" ]]; then
   cp "$REPO_PATH/final_model.int8.ptz" "$RUN_OUTPUT_DIR/"
 fi
-git rev-parse HEAD > "$RUN_OUTPUT_DIR/git_commit.txt"
+printf '%s\n' "$BOOTSTRAP_GIT_COMMIT" > "$RUN_OUTPUT_DIR/git_commit.txt"
 
-grep -E "PROVENANCE|VAL_SUMMARY|ARTIFACT_SUMMARY|RESULT|final_int8_zlib_roundtrip_exact" "$REPO_PATH/logs/$RUN_ID.txt" || true
+grep -E "^(PROVENANCE|VAL_SUMMARY|ARTIFACT_SUMMARY|RESULT|final_int8_zlib_roundtrip_exact)" "$REPO_PATH/logs/$RUN_ID.txt" || true
 echo "Output saved to: $RUN_OUTPUT_DIR"
