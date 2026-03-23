@@ -12,6 +12,7 @@ import io
 import math
 import os
 import random
+import socket
 import subprocess
 import sys
 import time
@@ -774,6 +775,20 @@ def main() -> None:
         logfile = f"logs/{args.run_id}.txt"
         print(logfile)
 
+    def safe_git_output(argv: list[str]) -> str:
+        try:
+            result = subprocess.run(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                cwd=Path(__file__).resolve().parent,
+            )
+        except OSError:
+            return "unknown"
+        return result.stdout.strip() if result.returncode == 0 else "unknown"
+
     def log0(msg: str, console: bool = True) -> None:
         if not master_process:
             return
@@ -792,6 +807,15 @@ def main() -> None:
         console=False,
     )
     log0("=" * 100, console=False)
+    git_branch = safe_git_output(["git", "branch", "--show-current"])
+    git_commit = safe_git_output(["git", "rev-parse", "HEAD"])
+    git_status = safe_git_output(["git", "status", "--porcelain"])
+    git_dirty = "unknown" if git_status == "unknown" else str(bool(git_status))
+    log0(
+        f"PROVENANCE run_id={args.run_id} seed={args.seed} hostname={socket.gethostname()} "
+        f"python_version={sys.version.split()[0]} pytorch_version={torch.__version__} "
+        f"world_size={world_size} git_branch={git_branch} git_commit={git_commit} git_dirty={git_dirty}"
+    )
 
     # -----------------------------
     # TOKENIZER + VALIDATION METRIC SETUP
@@ -993,6 +1017,10 @@ def main() -> None:
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                 f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
             )
+            log0(
+                f"VAL_SUMMARY step={step} val_loss={val_loss:.8f} "
+                f"val_bpb={val_bpb:.8f} elapsed_train_time_ms={training_time_ms:.0f}"
+            )
             torch.cuda.synchronize()
             t0 = time.perf_counter()
 
@@ -1065,10 +1093,13 @@ def main() -> None:
     # Save the raw state (useful for debugging/loading in PyTorch directly), then always produce
     # the compressed int8+zlib artifact and validate the round-tripped weights.
 
+    model_bytes = 0
+    code_bytes = len(code.encode("utf-8"))
+    quant_file_bytes = 0
+    total_submission_bytes = 0
     if master_process:
         torch.save(base_model.state_dict(), "final_model.pt")
         model_bytes = os.path.getsize("final_model.pt")
-        code_bytes = len(code.encode("utf-8"))
         log0(f"Serialized model: {model_bytes} bytes")
         log0(f"Code size: {code_bytes} bytes")
         log0(f"Total submission size: {model_bytes + code_bytes} bytes")
@@ -1083,13 +1114,18 @@ def main() -> None:
         with open("final_model.int8.ptz", "wb") as f:
             f.write(quant_blob)
         quant_file_bytes = os.path.getsize("final_model.int8.ptz")
-        code_bytes = len(code.encode("utf-8"))
         ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
+        total_submission_bytes = quant_file_bytes + code_bytes
+        headroom_bytes = 16_000_000 - total_submission_bytes
         log0(
             f"Serialized model int8+zlib: {quant_file_bytes} bytes "
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
-        log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+        log0(f"Total submission size int8+zlib: {total_submission_bytes} bytes")
+        log0(
+            f"ARTIFACT_SUMMARY raw_model_bytes={model_bytes} compressed_model_bytes={quant_file_bytes} "
+            f"code_bytes={code_bytes} total_bytes={total_submission_bytes} headroom_bytes={headroom_bytes}"
+        )
 
     if distributed:
         dist.barrier()
@@ -1117,6 +1153,13 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    if master_process:
+        log0(
+            f"RESULT run_id={args.run_id} seed={args.seed} git_commit={git_commit} "
+            f"final_val_bpb={q_val_bpb:.8f} final_val_loss={q_val_loss:.8f} "
+            f"bytes_model_int8_zlib={quant_file_bytes} bytes_total={total_submission_bytes} "
+            f"train_time_ms={training_time_ms:.0f}"
+        )
 
     if distributed:
         dist.destroy_process_group()
